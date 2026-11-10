@@ -23,16 +23,17 @@ int main()
 {
     signal(SIGINT, signalHandler);
 
-    int sock = socket(PF_INET, SOCK_DGRAM, 0);
+    int sock = socket(AF_INET6, SOCK_DGRAM, 0);
     if (sock < 0) {
         printf("Error at socket(): %#08X\n", errno);
         return 1;
     }
 
-    struct sockaddr_in si = {
-        .sin_family = AF_INET,
-        .sin_addr.s_addr = htonl(INADDR_ANY),
-        .sin_port = htons(PORT),
+    // By default, ipv6 sockets also accept ipv4 connections
+    struct sockaddr_in6 si = {
+        .sin6_family = AF_INET6,
+        .sin6_addr = in6addr_any,
+        .sin6_port = htons(PORT),
     };
 
     if (bind(sock, (struct sockaddr*)&si, sizeof(si)) < 0) {
@@ -41,9 +42,10 @@ int main()
     }
 
     printf("Listening on 0.0.0.0:%d...\n", PORT);
+    printf("Listening on [::]:%d...\n", PORT);
 
     Message in, out;
-    struct sockaddr_in source;
+    struct sockaddr_in6 source;
     socklen_t sourceLen = sizeof(source);
 
     for (;;) {
@@ -64,8 +66,16 @@ int main()
         in.len = received;
 
         Address addr;
-        addr.port = ntohs(source.sin_port);
-        memcpy(addr.ipv4, &source.sin_addr.s_addr, 4);
+        memset(&addr, 0, sizeof(Address));
+
+        addr.port = ntohs(source.sin6_port);
+        if (IN6_IS_ADDR_V4MAPPED(&source.sin6_addr)) {
+            addr.type = IPV4;
+            memcpy(addr.ipv4, &source.sin6_addr.s6_addr[12], 4);
+        } else {
+            addr.type = IPV6;
+            memcpy(addr.ipv6, &source.sin6_addr.s6_addr, 16);
+        }
 
         if (processMessage(&in, &addr, &out) == MESSAGE_IGNORE) {
             printf("Ignoring message...\n");

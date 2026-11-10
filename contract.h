@@ -20,9 +20,17 @@ typedef enum : u8
     MESSAGE_IGNORE,
 } MessageResult;
 
+typedef enum : u8
+{
+    IPV4,
+    IPV6,
+} AddressType;
+
 typedef struct
 {
+    AddressType type;
     u8 ipv4[4];
+    u8 ipv6[16];
     u16 port;
 } Address;
 

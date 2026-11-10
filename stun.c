@@ -259,19 +259,25 @@ static ProcessingResult processStunMessage(StunMessage* req, Address* source, St
         Attribute* addr = &resp->attributes[resp->attributeCount++];
         Attribute* xorAddr = &resp->attributes[resp->attributeCount++];
 
+        size_t addrLen = source->type == IPV4 ? 4 : 16;
+        u8 addrFamily = source->type == IPV4 ? 0x01 : 0x02;
+
         addr->type = ATTR_MAPPED_ADDRESS;
-        addr->len = 0x08;
         xorAddr->type = ATTR_XOR_MAPPED_ADDRESS;
-        xorAddr->len = 0x08;
 
-        resp->len += 12;
-        resp->len += 12;
+        // Family + port + address length
+        addr->len = 2 + 2 + addrLen;
+        xorAddr->len = 2 + 2 + addrLen;
 
-        // Family (ipv4)
+        // Header + attribute length
+        resp->len += 4 + addr->len;
+        resp->len += 4 + xorAddr->len;
+
+        // Family
         addr->value[0] = 0x00;
-        addr->value[1] = 0x01;
+        addr->value[1] = addrFamily;
         xorAddr->value[0] = 0x00;
-        xorAddr->value[1] = 0x01;
+        xorAddr->value[1] = addrFamily;
 
         // X-Port
         addr->value[2] = (source->port & 0xFF00) >> 8;
@@ -280,14 +286,10 @@ static ProcessingResult processStunMessage(StunMessage* req, Address* source, St
         xorAddr->value[3] = (source->port & 0x00FF) ^ magicCookie[1];
 
         // X-Address
-        addr->value[4] = source->ipv4[0];
-        addr->value[5] = source->ipv4[1];
-        addr->value[6] = source->ipv4[2];
-        addr->value[7] = source->ipv4[3];
-        xorAddr->value[4] = (source->ipv4[0]) ^ magicCookie[0];
-        xorAddr->value[5] = (source->ipv4[1]) ^ magicCookie[1];
-        xorAddr->value[6] = (source->ipv4[2]) ^ magicCookie[2];
-        xorAddr->value[7] = (source->ipv4[3]) ^ magicCookie[3];
+        for (int i = 0; i < addrLen; ++i) {
+            addr->value[4 + i] = source->ipv4[i];
+            xorAddr->value[4 + i] = (source->ipv4[i]) ^ magicCookie[i];
+        }
     }
 
     return PROC_SUCCESS;
