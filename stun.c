@@ -3,10 +3,13 @@
 #include <stdio.h>
 #include <string.h>
 
-#define MAXATTRSIZE 0x20
-#define MAXATTRCNT 0x10
+#define MAX_ATTR_CNT 0x20
+#define COOKIE_SIZE 0x4
+#define TRANSACTION_SIZE 0xC
+#define PREAMBLE_MASK 0xC0
+#define COMPREHENSION_REQUIRED_CUTOFF 0x8000
 
-static u8 magicCookie[4] = { 0x21, 0x12, 0xA4, 0x42 };
+static u8 magicCookie[COOKIE_SIZE] = { 0x21, 0x12, 0xA4, 0x42 };
 
 typedef enum : u8
 {
@@ -15,7 +18,9 @@ typedef enum : u8
     PARSE_UNALIGNED_MESSAGE_SIZE,
     PARSE_MALFORMED_HEADER,
     PARSE_MALFORMED_ATTRIBUTE,
+    PARSE_INVALID_PREAMBLE,
     PARSE_INVALID_COOKIE,
+    PARSE_TOO_MANY_ATTRIBUTES,
 } ParseResult;
 
 typedef enum : u8
@@ -23,6 +28,7 @@ typedef enum : u8
     PROC_SUCCESS = 0,
     PROC_UNSUPPORTED_CLASS,
     PROC_UNSUPPORTED_METHOD,
+    PROC_FAILED_OOM,
 } ProcessingResult;
 
 typedef struct {
@@ -31,15 +37,34 @@ typedef struct {
     u8* head;
 } Parser;
 
-static i16 parseShort(Parser* p) { return ((u16)*p->head++ << 8) | ((u16)*p->head++); }
-static i32 parseWord(Parser* p) { return (*p->head++ << 24) | (*p->head++ << 16) | (*p->head++ << 8) | (*p->head++); }
-static void parseArray(Parser* p, u8* arr, size_t len) 
+static size_t align4(size_t len) { return len + (4 - len) % 4; }
+static u16 parseShort(Parser* p) 
+{ 
+    u16 value = (p->head[0] << 8) | p->head[1]; 
+    p->head += 2;
+    return value;
+}
+static void parseArray(Parser* p, u8** arr, size_t len)
 {
-    memcpy(arr, p->head, len);
-    p->head += len;
+    *arr = p->head;
+    p->head += align4(len);
 }
 
-#define COMPREHENSION_REQUIRED_CUTOFF 0x8000
+static u8 getShortMsb(u16 val) { return (val & 0xFF00) >> 8; }
+static u8 getShortLsb(u16 val) { return (val & 0x00FF); }
+
+static void writeByte(Message* msg, u8 val) { msg->data[msg->len++] = val; }
+static void writeShort(Message* msg, u16 val)
+{
+    msg->data[msg->len++] = getShortMsb(val);
+    msg->data[msg->len++] = getShortLsb(val);
+}
+
+static void writeArray(Message* msg, u8* arr, size_t len)
+{
+    for (int i = 0; i < len; ++i)
+        msg->data[msg->len++] = arr[i];
+}
 
 typedef enum : u16
 {
@@ -82,23 +107,22 @@ typedef enum : u16
 typedef struct {
     AttributeType type;
     u16 len;
-    u8 value[MAXATTRSIZE];
+    u8* value;
 } Attribute;
 
 typedef struct {
     // Header
-    u16 preamble; // 0x00
     u16 type;
     u16 len;
-    u8 cookie[4]; // 0x2112A442
-    u8 transactionId[12];
+    u8* cookie;         // 4 bytes
+    u8* transactionId;  // 12 bytes
 
     // Derived fields
     MessageMethod method;
     MessageClass class;
 
     // Attributes
-    Attribute attributes[MAXATTRCNT];
+    Attribute attributes[MAX_ATTR_CNT];
     u8 attributeCount;
 
 } StunMessage;
@@ -106,18 +130,18 @@ typedef struct {
 static ParseResult parseStunMessage(Message* msg, StunMessage* stun)
 {
     if (msg->len < 20) return PARSE_MALFORMED_HEADER;
+    if (msg->data[0] & PREAMBLE_MASK) return PARSE_INVALID_PREAMBLE;
 
     Parser p; 
     p.len = msg->len;
     p.rawBuffer = msg->data;
     p.head = msg->data;
 
-    stun->preamble = *p.head & 0xC0;
     stun->type = parseShort(&p);
     stun->len = parseShort(&p);
 
-    parseArray(&p, stun->cookie, sizeof(stun->cookie));
-    parseArray(&p, stun->transactionId, sizeof(stun->transactionId));
+    parseArray(&p, &stun->cookie, COOKIE_SIZE);
+    parseArray(&p, &stun->transactionId, TRANSACTION_SIZE);
 
     printf("Parsing message with tId = 0x");
     for (int i = 0; i < 12; ++i)
@@ -136,9 +160,9 @@ static ParseResult parseStunMessage(Message* msg, StunMessage* stun)
     stun->attributeCount = 0;
 
     while (stun->len - processed >= 4) {
-        if (stun->attributeCount >= MAXATTRCNT) {
-            printf("More than %d attributes found in request, ignoring\n", MAXATTRCNT);
-            break;
+        if (stun->attributeCount >= MAX_ATTR_CNT) {
+            printf("More than %d attributes found in request, ignoring\n", MAX_ATTR_CNT);
+            return PARSE_TOO_MANY_ATTRIBUTES;
         }
 
         Attribute* att = &stun->attributes[stun->attributeCount];
@@ -149,22 +173,86 @@ static ParseResult parseStunMessage(Message* msg, StunMessage* stun)
         if (stun->len - processed < att->len) {
             printf("Attribute has length %d, but remaining request length (%zu) won't allow it\n", att->len, stun->len - processed);
             return PARSE_MALFORMED_ATTRIBUTE;
-        } else if (att->len > MAXATTRSIZE) {
-            printf("Attribute is too large (%d)\n", att->len);
-            return PARSE_MALFORMED_ATTRIBUTE;
         }
 
-        parseArray(&p, att->value, att->len);
-        processed += att->len;
+        parseArray(&p, &att->value, att->len);
+        processed += align4(att->len);
         stun->attributeCount++;
     }
 
     return PARSE_SUCCESS;
 }
 
-static ProcessingResult processStunMessage(StunMessage* req, Address* source, StunMessage* resp)
+static u32 emitUnknownAttribute(Message* msg, AttributeType* attrs, size_t count)
 {
-    MessageMethod reqMethod = ((req->type & 0x3D00) >> 2) | ((req->type & 0x00E0) >> 1) | (req->type & 0x000F);
+    size_t contentLen = align4(count * 2);
+    size_t attrLen = 2 + 2 + contentLen;
+    if (msg->len + attrLen > MAXMSGSIZE)
+        return 0;
+
+    writeShort(msg, ATTR_UNKNOWN_ATTRIBUTE);
+    writeShort(msg, count * 2);
+
+    for (int i = 0; i < count; ++i)
+        writeShort(msg, attrs[i]);
+
+    if (count % 2)
+        writeShort(msg, 0);
+
+    return attrLen;
+}
+
+static u32 emitErrorAttribute(Message* msg, ErrorCodeAttrValue code, u8* errMsg, size_t errMsgLen)
+{
+    size_t contentLen = align4(errMsgLen);
+    size_t attrLen = 4 + 4 + contentLen;
+    if (msg->len + attrLen > MAXMSGSIZE)
+        return 0;
+
+    writeShort(msg, ATTR_ERROR_CODE);
+    writeShort(msg, errMsgLen + 4);
+
+    writeShort(msg, 0);
+    writeByte(msg, code / 100);
+    writeByte(msg, code % 100);
+
+    writeArray(msg, errMsg, errMsgLen);
+    for (int i = errMsgLen; i < contentLen; ++i)
+        writeByte(msg, 0);
+
+    return attrLen;
+}
+
+static u32 emitXorMappedAddress(Message* msg, Address* src, u8* transactionId)
+{
+    size_t addrLen = src->type == IPV4 ? 4 : 16;
+    size_t attrLen = 2 + 2 + 2 + 2 + addrLen;
+    if (msg->len + attrLen > MAXMSGSIZE)
+        return 0;
+
+    writeShort(msg, ATTR_XOR_MAPPED_ADDRESS);
+    writeShort(msg, addrLen + 4);
+
+    u8 addrFamily = src->type == IPV4 ? 0x01 : 0x02;
+    writeShort(msg, addrFamily);
+
+    writeByte(msg, getShortMsb(src->port) ^ magicCookie[0]);
+    writeByte(msg, getShortLsb(src->port) ^ magicCookie[1]);
+
+    for (int i = 0; i < 4; ++i)
+        writeByte(msg, src->ip[i] ^ magicCookie[i]);
+
+    if (src->type == IPV6) {
+        for (int i = 0; i < 12; ++i)
+            writeByte(msg, src->ip[4 + i] ^ transactionId[i]);
+    }
+
+    return attrLen;
+}
+
+static ProcessingResult processStunMessage(StunMessage* req, Address* source, Message* resp)
+{
+    MessageMethod reqMethod = ((req->type & 0x3E00) >> 2) | ((req->type & 0x00E0) >> 1) | (req->type & 0x000F);
     MessageClass reqClass = ((req->type & 0x0100) >> 7) | ((req->type & 0x0010) >> 4);
 
     if (reqMethod != METHOD_BINDING) return PROC_UNSUPPORTED_METHOD;
@@ -172,10 +260,6 @@ static ProcessingResult processStunMessage(StunMessage* req, Address* source, St
 
     MessageMethod respMethod = METHOD_BINDING;
     MessageClass respClass = CLASS_SUCCESS_RESPONSE;
-
-    // Process attributes
-    resp->attributeCount = 0;
-    resp->len = 0;
 
     AttributeType validAttrs[] = {
         ATTR_USERNAME,
@@ -187,7 +271,7 @@ static ProcessingResult processStunMessage(StunMessage* req, Address* source, St
     };
 
     ErrorCodeAttrValue errorCode = 0;
-    AttributeType unknownAttrs[MAXATTRCNT];
+    AttributeType unknownAttrs[MAX_ATTR_CNT];
     u8 unknownCount = 0;
 
     for (int i = 0; i < req->attributeCount; ++i) {
@@ -195,7 +279,7 @@ static ProcessingResult processStunMessage(StunMessage* req, Address* source, St
         for (int j = 0; j < sizeof(validAttrs) / sizeof(AttributeType); ++j)
             valid |= req->attributes[i].type == validAttrs[j];
 
-        if (valid || req->attributes[i].type > COMPREHENSION_REQUIRED_CUTOFF) 
+        if (valid || req->attributes[i].type >= COMPREHENSION_REQUIRED_CUTOFF)
             continue;
 
         printf("Unknown attribute %08X on index %08X for request ", req->attributes[i].type, i);
@@ -205,92 +289,34 @@ static ProcessingResult processStunMessage(StunMessage* req, Address* source, St
 
         unknownAttrs[unknownCount++] = req->attributes[i].type;
         errorCode = ERROR_UNKNOWN_ATTRIBUTE;
-    }
-
-    if (unknownCount > 0) {
-        Attribute* unk= &resp->attributes[resp->attributeCount++];
-        unk->type = ATTR_UNKNOWN_ATTRIBUTE;
-
-        u16 head = 0;
-        for (int i = 0; i < unknownCount; ++i) {
-            unk->value[head++] = (unknownAttrs[i] & 0xFF00) >> 8;
-            unk->value[head++] = unknownAttrs[i] & 0x00FF;
-        }
-
-        if (unknownCount % 2) {
-            // Add padding
-            unk->value[head++] = 0;
-            unk->value[head++] = 0;
-        }
-
-        unk->len = head;
-        resp->len += head + 4;
-    }
-
-    if (errorCode > 0) {
-        char msg[32] = "unknown attribute";
-
-        Attribute* err = &resp->attributes[resp->attributeCount++];
-        err->type = ATTR_ERROR_CODE;
-
-        u16 head = 0;
-        err->value[head++] = 0;
-        err->value[head++] = 0;
-        err->value[head++] = errorCode / 100;
-        err->value[head++] = errorCode % 100;
-        memcpy(err->value + head, msg, sizeof(msg));
-        head += sizeof(msg);
-
-        err->len = head;
-        resp->len += head + 4;
-
-        // Change response class to error response
         respClass = CLASS_ERROR_RESPONSE;
     }
 
     // Build response header
-    resp->type = ((respMethod & 0x0F40) << 2) | ((respMethod & 0x0070) < 1) | (respMethod & 0x000F);
-    resp->type |= ((respClass & 0x0002) << 7) | ((respClass & 0x0001) << 4);
+    u16 respType  = ((respMethod & 0x0F80) << 2) | ((respMethod & 0x0070) << 1) | (respMethod & 0x000F);
+        respType |= ((respClass & 0x0002) << 7) | ((respClass & 0x0001) << 4);
+    writeShort(resp, respType);
 
-    memcpy(resp->cookie, magicCookie, sizeof(resp->cookie));
-    memcpy(resp->transactionId, req->transactionId, sizeof(resp->transactionId));
+    u16 respSize = 0;
+    u8* respSizeOffset = resp->data + resp->len;
+    writeShort(resp, 0); // Reserve space for size
+
+    writeArray(resp, magicCookie, COOKIE_SIZE);
+    writeArray(resp, req->transactionId, TRANSACTION_SIZE);
 
     if (respClass == CLASS_SUCCESS_RESPONSE) {
-        Attribute* addr = &resp->attributes[resp->attributeCount++];
-        Attribute* xorAddr = &resp->attributes[resp->attributeCount++];
-
-        size_t addrLen = source->type == IPV4 ? 4 : 16;
-        u8 addrFamily = source->type == IPV4 ? 0x01 : 0x02;
-
-        addr->type = ATTR_MAPPED_ADDRESS;
-        xorAddr->type = ATTR_XOR_MAPPED_ADDRESS;
-
-        // Family + port + address length
-        addr->len = 2 + 2 + addrLen;
-        xorAddr->len = 2 + 2 + addrLen;
-
-        // Header + attribute length
-        resp->len += 4 + addr->len;
-        resp->len += 4 + xorAddr->len;
-
-        // Family
-        addr->value[0] = 0x00;
-        addr->value[1] = addrFamily;
-        xorAddr->value[0] = 0x00;
-        xorAddr->value[1] = addrFamily;
-
-        // X-Port
-        addr->value[2] = (source->port & 0xFF00) >> 8;
-        addr->value[3] = source->port & 0x00FF;
-        xorAddr->value[2] = ((source->port & 0xFF00) >> 8) ^ magicCookie[0];
-        xorAddr->value[3] = (source->port & 0x00FF) ^ magicCookie[1];
-
-        // X-Address
-        for (int i = 0; i < addrLen; ++i) {
-            addr->value[4 + i] = source->ipv4[i];
-            xorAddr->value[4 + i] = (source->ipv4[i]) ^ magicCookie[i];
+        respSize += emitXorMappedAddress(resp, source, req->transactionId);
+    }
+    else {
+        if (errorCode == ERROR_UNKNOWN_ATTRIBUTE) {
+            char* err = "unknown attribute";
+            respSize += emitUnknownAttribute(resp, unknownAttrs, unknownCount);
+            respSize += emitErrorAttribute(resp, errorCode, err, strlen(err));
         }
     }
+
+    *respSizeOffset++ = getShortMsb(respSize);
+    *respSizeOffset++ = getShortLsb(respSize);
 
     return PROC_SUCCESS;
 }
@@ -308,38 +334,10 @@ MessageResult processMessage(Message *in, Address *source, Message *out)
     printf("  attributeCount = %d\n", req.attributeCount);
 
     /* Process request */
-    StunMessage resp;
-    ProcessingResult proc = processStunMessage(&req, source, &resp);
+    ProcessingResult proc = processStunMessage(&req, source, out);
     if (proc != PROC_SUCCESS) {
         printf("Failed processing message (error = %#08X)\n", proc);
         return MESSAGE_IGNORE;
-    }
-
-    /* Stamp response into message */
-    memset(out, 0, sizeof(*out));
-
-    out->data[out->len++] = (resp.type & 0xFF00) >> 8;
-    out->data[out->len++] = resp.type & 0x00FF;
-
-    out->data[out->len++] = (resp.len & 0xFF00) >> 8;
-    out->data[out->len++] = resp.len & 0x00FF;
-
-    // Magic Cookie
-    for (int i = 0; i < 4; ++i)
-        out->data[out->len++] = resp.cookie[i];
-
-    // Transaction ID
-    for (int i = 0; i < 12; ++i)
-        out->data[out->len++] = resp.transactionId[i];
-
-    // Attributes
-    for (int i = 0; i < resp.attributeCount; ++i) {
-        out->data[out->len++] = (resp.attributes[i].type & 0xFF00) >> 8;
-        out->data[out->len++] = resp.attributes[i].type & 0x00FF;
-        out->data[out->len++] = (resp.attributes[i].len & 0xFF00) >> 8;
-        out->data[out->len++] = resp.attributes[i].len & 0x00FF;
-        memcpy(out->data + out->len, resp.attributes[i].value, resp.attributes[i].len);
-        out->len += resp.attributes[i].len;
     }
 
     return MESSAGE_RESPOND;

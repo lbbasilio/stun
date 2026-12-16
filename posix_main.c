@@ -1,7 +1,6 @@
 #include "contract.h"
 #include "stun.c"
 
-#include <signal.h>
 #include <stdio.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -11,18 +10,8 @@
 
 #define PORT 8080
 
-void signalHandler(int signal)
-{
-    if (signal == SIGINT) {
-        printf("SIGINT intercepted!\n");
-        exit(0);
-    }
-}
-
 int main()
 {
-    signal(SIGINT, signalHandler);
-
     int sock = socket(AF_INET6, SOCK_DGRAM, 0);
     if (sock < 0) {
         printf("Error at socket(): %#08X\n", errno);
@@ -50,6 +39,7 @@ int main()
 
     for (;;) {
         memset(&in, 0, sizeof(in));
+        memset(&out, 0, sizeof(out));
         memset(&source, 0, sizeof(source));
 
         ssize_t received = recvfrom(sock, 
@@ -71,10 +61,10 @@ int main()
         addr.port = ntohs(source.sin6_port);
         if (IN6_IS_ADDR_V4MAPPED(&source.sin6_addr)) {
             addr.type = IPV4;
-            memcpy(addr.ipv4, &source.sin6_addr.s6_addr[12], 4);
+            memcpy(addr.ip, &source.sin6_addr.s6_addr[12], 4);
         } else {
             addr.type = IPV6;
-            memcpy(addr.ipv6, &source.sin6_addr.s6_addr, 16);
+            memcpy(addr.ip, &source.sin6_addr.s6_addr, 16);
         }
 
         if (processMessage(&in, &addr, &out) == MESSAGE_IGNORE) {

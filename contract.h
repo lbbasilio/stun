@@ -29,8 +29,7 @@ typedef enum : u8
 typedef struct
 {
     AddressType type;
-    u8 ipv4[4];
-    u8 ipv6[16];
+    u8 ip[16];
     u16 port;
 } Address;
 
