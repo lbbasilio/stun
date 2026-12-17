@@ -42,10 +42,10 @@ int main()
         memset(&out, 0, sizeof(out));
         memset(&source, 0, sizeof(source));
 
-        ssize_t received = recvfrom(sock, 
-                                    in.data, 
-                                    sizeof(in.data), 
-                                    0, 
+        ssize_t received = recvfrom(sock,
+                                    in.data,
+                                    sizeof(in.data),
+                                    0,
                                     (struct sockaddr*)&source,
                                     &sourceLen);
         if (received < 0) {
@@ -72,11 +72,11 @@ int main()
             continue;
         }
 
-        ssize_t sent = sendto(sock, 
-                              out.data, 
-                              out.len, 
-                              0, 
-                              (struct sockaddr*)&source, 
+        ssize_t sent = sendto(sock,
+                              out.data,
+                              out.len,
+                              0,
+                              (struct sockaddr*)&source,
                               sourceLen);
         if (sent < 0) {
             printf("Error at sendto(): %#08X\n", errno);
