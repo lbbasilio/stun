@@ -11,7 +11,7 @@
 
 static u8 magicCookie[COOKIE_SIZE] = { 0x21, 0x12, 0xA4, 0x42 };
 
-typedef enum : u8
+typedef enum
 {
     PARSE_SUCCESS = 0,
     PARSE_SIZE_MISMATCH,
@@ -23,7 +23,7 @@ typedef enum : u8
     PARSE_TOO_MANY_ATTRIBUTES,
 } ParseResult;
 
-typedef enum : u8
+typedef enum
 {
     PROC_SUCCESS = 0,
     PROC_UNSUPPORTED_CLASS,
@@ -66,7 +66,7 @@ static void writeArray(Message* msg, u8* arr, size_t len)
         msg->data[msg->len++] = arr[i];
 }
 
-typedef enum : u16
+typedef enum
 {
     ATTR_MAPPED_ADDRESS     = 0x0001,
     ATTR_USERNAME           = 0x0006,
@@ -81,7 +81,7 @@ typedef enum : u16
     ATTR_FINGERPRINT        = 0x8028,
 } AttributeType;
 
-typedef enum : u16
+typedef enum
 {
     ERROR_TRY_ALTERNATE       = 300,
     ERROR_BAD_REQUEST         = 400,
@@ -91,12 +91,12 @@ typedef enum : u16
     ERROR_INTERNAL_ERROR      = 500,
 } ErrorCodeAttrValue;
 
-typedef enum : u16
+typedef enum
 {
     METHOD_BINDING = 0b000000000001,
 } MessageMethod;
 
-typedef enum : u16 
+typedef enum
 {
     CLASS_REQUEST = 0b00,
     CLASS_INDICATION = 0b01,
@@ -117,10 +117,6 @@ typedef struct {
     u8* cookie;         // 4 bytes
     u8* transactionId;  // 12 bytes
 
-    // Derived fields
-    MessageMethod method;
-    MessageClass class;
-
     // Attributes
     Attribute attributes[MAX_ATTR_CNT];
     u8 attributeCount;
@@ -132,7 +128,7 @@ static ParseResult parseStunMessage(Message* msg, StunMessage* stun)
     if (msg->len < 20) return PARSE_MALFORMED_HEADER;
     if (msg->data[0] & PREAMBLE_MASK) return PARSE_INVALID_PREAMBLE;
 
-    Parser p; 
+    Parser p;
     p.len = msg->len;
     p.rawBuffer = msg->data;
     p.head = msg->data;
@@ -149,7 +145,7 @@ static ParseResult parseStunMessage(Message* msg, StunMessage* stun)
     printf("\n");
 
     for (int i = 0; i < 4; ++i) {
-        if (stun->cookie[i] != magicCookie[i]) 
+        if (stun->cookie[i] != magicCookie[i])
             return PARSE_INVALID_COOKIE;
     }
 
@@ -190,11 +186,11 @@ static u32 emitUnknownAttribute(Message* msg, AttributeType* attrs, size_t count
     if (msg->len + attrLen > MAXMSGSIZE)
         return 0;
 
-    writeShort(msg, ATTR_UNKNOWN_ATTRIBUTE);
+    writeShort(msg, (u16)ATTR_UNKNOWN_ATTRIBUTE);
     writeShort(msg, count * 2);
 
     for (int i = 0; i < count; ++i)
-        writeShort(msg, attrs[i]);
+        writeShort(msg, (u16)attrs[i]);
 
     if (count % 2)
         writeShort(msg, 0);

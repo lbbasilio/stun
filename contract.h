@@ -14,13 +14,13 @@ typedef int32_t i32;
 
 #define MAXMSGSIZE 0x10000
 
-typedef enum : u8 
+typedef enum
 {
     MESSAGE_RESPOND = 0,
     MESSAGE_IGNORE,
 } MessageResult;
 
-typedef enum : u8
+typedef enum
 {
     IPV4,
     IPV6,
